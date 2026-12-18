@@ -611,6 +611,9 @@ static NV_STATUS fault_buffer_flush_locked(uvm_parent_gpu_t *parent_gpu,
 
     UVM_ASSERT(uvm_sem_is_locked(&parent_gpu->isr.replayable_faults.service_lock));
 
+    if (nv_lab_lost(parent_gpu->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
+
     // Wait for the prior replay to flush out old fault messages
     if (flush_mode == UVM_GPU_BUFFER_FLUSH_MODE_WAIT_UPDATE_PUT) {
         status = uvm_tracker_wait(&replayable_faults->replay_tracker);
@@ -633,11 +636,15 @@ static NV_STATUS fault_buffer_flush_locked(uvm_parent_gpu_t *parent_gpu,
     while (get != put) {
         // Wait until valid bit is set
         UVM_SPIN_WHILE(!parent_gpu->fault_buffer_hal->entry_is_valid(parent_gpu, get), &spin) {
+            if (nv_lab_lost(parent_gpu->lab_loss))
+                return NV_ERR_GPU_IS_LOST;
+
             // Channels might be idle (e.g. in teardown) so check for errors
             // actively. In that case the gpu pointer is valid.
             status = gpu ? uvm_channel_manager_check_errors(gpu->channel_manager) : uvm_global_get_status();
             if (status != NV_OK) {
-                write_get(parent_gpu, get);
+                if (!nv_lab_lost(parent_gpu->lab_loss))
+                    write_get(parent_gpu, get);
                 return status;
             }
         }
@@ -647,6 +654,9 @@ static NV_STATUS fault_buffer_flush_locked(uvm_parent_gpu_t *parent_gpu,
         if (get == replayable_faults->max_faults)
             get = 0;
     }
+
+    if (nv_lab_lost(parent_gpu->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
 
     write_get(parent_gpu, get);
 
@@ -875,6 +885,9 @@ static NV_STATUS fetch_fault_buffer_entries(uvm_parent_gpu_t *parent_gpu,
         // become valid, we have to do it individually since entries can be
         // written out of order
         UVM_SPIN_WHILE(!parent_gpu->fault_buffer_hal->entry_is_valid(parent_gpu, get), &spin) {
+            if (nv_lab_lost(parent_gpu->lab_loss))
+                goto done;
+
             // We have some entry to work on. Let's do the rest later.
             if (fetch_mode == FAULT_FETCH_MODE_BATCH_READY && fault_index > 0)
                 goto done;
@@ -955,7 +968,13 @@ static NV_STATUS fetch_fault_buffer_entries(uvm_parent_gpu_t *parent_gpu,
     }
 
 done:
-    write_get(parent_gpu, get);
+    if (nv_lab_lost(parent_gpu->lab_loss)) {
+        if (status == NV_OK)
+            status = NV_ERR_GPU_IS_LOST;
+    }
+    else {
+        write_get(parent_gpu, get);
+    }
 
     batch_context->num_cached_faults = fault_index;
     batch_context->num_coalesced_faults = num_coalesced_faults;

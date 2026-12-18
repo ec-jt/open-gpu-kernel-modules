@@ -206,6 +206,7 @@ int nv_status_to_errno(NV_STATUS status)
         case NV_ERR_NO_VALID_PATH:
             return ENOENT;
 
+        case NV_ERR_GPU_IS_LOST:
         case NV_ERR_RC_ERROR:
         case NV_ERR_ECC_ERROR:
             return EIO;

@@ -30,6 +30,7 @@
 #include "nv_uvm_types.h"
 #include "nv_uvm_user_types.h"
 #include "uvm_linux.h"
+#include "nv-uvm-lab-loss.h"
 #include "nv-kref.h"
 #include "uvm_common.h"
 #include "ctrl2080mc.h"
@@ -49,6 +50,8 @@
 #include "nv-kthread-q.h"
 #include <linux/mmu_notifier.h>
 #include "uvm_conf_computing.h"
+
+extern char *uvm_lab_loss_target;
 
 #define UVM_PARENT_GPU_UUID_PREFIX "GPU-"
 #define UVM_GPU_UUID_PREFIX "GI-"
@@ -989,6 +992,9 @@ struct uvm_parent_gpu_struct
     // registered with RM's Linux layer (between nvUvmInterfaceRegisterGpu() and
     // nvUvmInterfaceUnregisterGpu()).
     struct pci_dev *pci_dev;
+
+    // Non-NULL only for the selected unpartitioned PCI device.
+    atomic_t *lab_loss;
 
     // On kernels with NUMA support, this entry contains the closest CPU NUMA
     // node to this GPU. Otherwise, the value will be -1.

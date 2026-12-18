@@ -613,7 +613,8 @@ NV_STATUS uvm_channel_get_status(uvm_channel_t *channel);
 
 // Check for channel errors
 // Checks for channel errors by calling uvm_channel_get_status().
-// If a fatal error occurred, sets the global fatal error and prints errors.
+// Returns NV_ERR_GPU_IS_LOST for isolated lab bus loss. This is an error,
+// never successful completion. Other fatal errors set the global fatal error.
 NV_STATUS uvm_channel_check_errors(uvm_channel_t *channel);
 
 // Check errors on all channels in the channel manager

@@ -4060,7 +4060,9 @@ osIovaUnmap
     }
 
     pGpu = gpumgrGetGpuFromId(pIovaMapping->iovaspaceId);
-    if (pGpu == NULL)
+    // Never try to synthesize a peer/MMIO unmap without its device.
+    if (pGpu == NULL && (pIovaMapping->pOsData == NULL ||
+        memdescGetFlag(pIovaMapping->pPhysMemDesc, MEMDESC_FLAGS_PEER_IO_MEM)))
     {
         return;
     }
@@ -4075,9 +4077,9 @@ osIovaUnmap
         return;
     }
 
-    nv = NV_GET_NV_STATE(pGpu);
+    nv = pGpu ? NV_GET_NV_STATE(pGpu) : NULL;
 
-    if (skipIovaMappingForTegra(pIovaMapping, nv))
+    if (nv && skipIovaMappingForTegra(pIovaMapping, nv))
     {
         return;
     }
@@ -4125,7 +4127,7 @@ osIovaUnmap
 
     if (pPriv != NULL)
     {
-        status = nv_dma_unmap_alloc(nv->dma_dev,
+        status = nv_dma_unmap_alloc(nv ? nv->dma_dev : NULL,
             osPageCount,
             &pIovaMapping->iovaArray[0], &pPriv);
         if (status != NV_OK)

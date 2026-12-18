@@ -350,6 +350,8 @@ _iovaspaceCreateSubmapping
     return NV_OK;
 }
 
+static void _iovaspaceDestroyRootMapping(OBJIOVASPACE *, PIOVAMAPPING);
+
 static void
 _iovaspaceDestroySubmapping
 (
@@ -386,13 +388,17 @@ _iovaspaceDestroySubmapping
     }
 
     portMemFree(pIovaMapping);
-    --pIOVAS->mappingCount;
+    if (pIOVAS != NULL)
+        --pIOVAS->mappingCount;
 
     //
     // After destroying a submapping, release its reference on the root mapping.
     // The reference was acquired in _iovaspaceCreateSubmapping().
     //
-    iovaspaceReleaseMapping(pIOVAS, pRootIovaMapping);
+    if (pIOVAS != NULL)
+        iovaspaceReleaseMapping(pIOVAS, pRootIovaMapping);
+    else if (--pRootIovaMapping->refcount == 0)
+        _iovaspaceDestroyRootMapping(NULL, pRootIovaMapping);
 }
 
 static NV_STATUS
@@ -545,7 +551,8 @@ _iovaspaceDestroyRootMapping
     osIovaUnmap(pIovaMapping);
     portMemFree(pIovaMapping);
 
-    --pIOVAS->mappingCount;
+    if (pIOVAS != NULL)
+        --pIOVAS->mappingCount;
 }
 
 void
@@ -612,6 +619,19 @@ void iovaMappingDestroy(PIOVAMAPPING pIovaMapping)
 
     if (pIOVAS == NULL)
     {
+        // Only the final memdesc destruction path comes here. Root OS
+        // allocation maps own a pinned DMA device, unlike peer BARs. Walk
+        // the normal parent/child unlink path without an already-dead IOVAS.
+        NvBool sub = memdescIsSubMemoryMemDesc(pIovaMapping->pPhysMemDesc);
+        PIOVAMAPPING root = sub ? pIovaMapping->link.pParent : pIovaMapping;
+        if (root && root->pOsData != NULL && root->refcount != 0)
+        {
+            if (sub)
+                _iovaspaceDestroySubmapping(NULL, pIovaMapping);
+            else
+                _iovaspaceDestroyRootMapping(NULL, pIovaMapping);
+            return;
+        }
         NV_PRINTF(LEVEL_WARNING,
                   "IOVA mapping outlived IOVAS 0x%x\n",
                   pIovaMapping->iovaspaceId);

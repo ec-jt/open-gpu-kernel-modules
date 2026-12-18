@@ -808,7 +808,7 @@ static void access_counter_buffer_flush_locked(uvm_access_counter_buffer_t *acce
     while (get != put) {
         // Wait until valid bit is set
         UVM_SPIN_WHILE(!parent_gpu->access_counter_buffer_hal->entry_is_valid(access_counters, get), &spin) {
-            if (uvm_global_get_status() != NV_OK)
+            if (uvm_global_get_status() != NV_OK || nv_lab_lost(parent_gpu->lab_loss))
                 goto done;
         }
 
@@ -819,7 +819,8 @@ static void access_counter_buffer_flush_locked(uvm_access_counter_buffer_t *acce
     }
 
 done:
-    write_get(access_counters, get);
+    if (!nv_lab_lost(parent_gpu->lab_loss))
+        write_get(access_counters, get);
 }
 
 void uvm_parent_gpu_access_counter_buffer_flush(uvm_parent_gpu_t *parent_gpu)
@@ -955,7 +956,7 @@ static NvU32 fetch_access_counter_buffer_entries(uvm_access_counter_buffer_t *ac
 
             // There's no entry to work on and something has gone wrong. Ignore
             // the rest.
-            if (uvm_global_get_status() != NV_OK)
+            if (uvm_global_get_status() != NV_OK || nv_lab_lost(parent_gpu->lab_loss))
                goto done;
         }
 
@@ -981,7 +982,8 @@ static NvU32 fetch_access_counter_buffer_entries(uvm_access_counter_buffer_t *ac
     }
 
 done:
-    write_get(access_counters, get);
+    if (!nv_lab_lost(parent_gpu->lab_loss))
+        write_get(access_counters, get);
 
     return notification_index;
 }

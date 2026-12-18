@@ -55,6 +55,8 @@
             if (do_init_check) {                                                    \
                 if (!uvm_fd_va_space(filp))                                         \
                     params.rmStatus = NV_ERR_ILLEGAL_ACTION;                        \
+                else if (uvm_lab_va_lost(uvm_fd_va_space(filp)))                    \
+                    params.rmStatus = NV_ERR_GPU_IS_LOST;                           \
             }                                                                       \
             if (likely(params.rmStatus == NV_OK))                                   \
                 params.rmStatus = function_name(&params, filp);                     \
@@ -94,6 +96,8 @@
             if (do_init_check) {                                                        \
                 if (!uvm_fd_va_space(filp))                                             \
                     params->rmStatus = NV_ERR_ILLEGAL_ACTION;                           \
+                else if (uvm_lab_va_lost(uvm_fd_va_space(filp)))                        \
+                    params->rmStatus = NV_ERR_GPU_IS_LOST;                              \
             }                                                                           \
             if (likely(params->rmStatus == NV_OK))                                      \
                 params->rmStatus = function_name(params, filp);                         \

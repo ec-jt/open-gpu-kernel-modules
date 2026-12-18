@@ -38,6 +38,9 @@
 #include "gpu/mem_mgr/mem_mgr.h"
 
 #include "nverror.h"
+
+// Private Linux lab build. pOsGpuInfo belongs to this live RM device.
+extern NvBool NV_API_CALL nv_lab_uvm_contain_lost_channel(void *os_info);
 #include "nvstatus.h"
 
 static NV_STATUS
@@ -247,6 +250,7 @@ NV_STATUS krcErrorSetNotifier_IMPL
     NvU32         status          = NV_OK;
     NvU32         flushFlags      = 0;
     NvBool        bNewListCreated = NV_FALSE;
+    NvBool        bLabLocal       = NV_FALSE;
     CHANNEL_NODE *pChanNode;
     CHANNEL_LIST *pChanList;
 
@@ -259,7 +263,15 @@ NV_STATUS krcErrorSetNotifier_IMPL
     //
     if (pKernelChannel->bUvmOwned)
     {
-        sysSetRecoveryOsRebootRequired(pSys, NV_TRUE);
+        // The notifier must still be written and the lost channel halted.
+        // Keep the stock reboot requirement for every ambiguous event.
+        bLabLocal = (exceptType == ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS &&
+                     scope == RC_NOTIFIER_SCOPE_CHANNEL &&
+                     pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST) &&
+                     !pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_CONNECTED) &&
+                     nv_lab_uvm_contain_lost_channel(pGpu->pOsGpuInfo));
+        if (!bLabLocal)
+            sysSetRecoveryOsRebootRequired(pSys, NV_TRUE);
     }
 
     //
@@ -343,6 +355,10 @@ NV_STATUS krcErrorSetNotifier_IMPL
     }
 
 Error:
+    // If channel notification failed, preserve the vendor recovery policy.
+    if (bLabLocal && status != NV_OK)
+        sysSetRecoveryOsRebootRequired(pSys, NV_TRUE);
+
     if (bNewListCreated)
     {
         kfifoChannelListDestroy(pGpu, pKernelFifo, pChanList);

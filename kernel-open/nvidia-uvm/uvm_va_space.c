@@ -651,6 +651,11 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
 
     uvm_mutex_lock(&g_uvm_global.global_lock);
 
+    // Channels, VA mappings, deferred objects and notifications are drained.
+    // The retained target is still alive until uvm_gpu_release_locked below.
+    nv_lab_va_put(va_space->lab_peer_hold);
+    va_space->lab_peer_hold = NULL;
+
     // Release the GPUs and their peer counts. Do not use
     // for_each_gpu_in_mask for the outer loop as it reads the GPU
     // state, which might get destroyed.
@@ -796,6 +801,34 @@ static void va_space_parent_gpu_register(uvm_va_space_t *va_space, uvm_parent_gp
         node_info->routing_table[uvm_parent_id_gpu_index(parent->id)] = parent;
 }
 
+static bool lab_va_lost_locked(uvm_va_space_t *va_space)
+{
+    uvm_gpu_t *gpu;
+
+    if (!READ_ONCE(va_space->lab_check_loss))
+        return false;
+
+    for_each_va_space_gpu(gpu, va_space) {
+        if (nv_lab_lost(gpu->parent->lab_loss))
+            return true;
+    }
+
+    return false;
+}
+
+bool uvm_lab_va_lost(uvm_va_space_t *va_space)
+{
+    bool lost;
+
+    if (!READ_ONCE(va_space->lab_check_loss))
+        return false;
+
+    uvm_va_space_down_read(va_space);
+    lost = lab_va_lost_locked(va_space);
+    uvm_va_space_up_read(va_space);
+    return lost;
+}
+
 // Note that the "VA space" in the function name refers to a UVM per-process
 // VA space. (This is different from a per-GPU VA space.)
 NV_STATUS uvm_va_space_register_gpu(uvm_va_space_t *va_space,
@@ -809,6 +842,7 @@ NV_STATUS uvm_va_space_register_gpu(uvm_va_space_t *va_space,
     uvm_va_range_t *va_range;
     uvm_gpu_t *gpu;
     bool gpu_can_access_sysmem = true;
+    bool lab_acquired = false;
     uvm_processor_mask_t *peers_to_release = NULL;
     bool enable_devmem = !(va_space->initialization_flags & UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS);
 
@@ -838,6 +872,38 @@ NV_STATUS uvm_va_space_register_gpu(uvm_va_space_t *va_space,
     if (uvm_processor_mask_test(&va_space->registered_gpus, gpu->id)) {
         status = NV_ERR_INVALID_DEVICE;
         goto done;
+    }
+
+    // Decide before publishing the new GPU. A prior or concurrent loss
+    // must not be allowed to join another device's address space.
+    if (gpu->parent->lab_loss)
+        WRITE_ONCE(va_space->lab_check_loss, true);
+
+    if (va_space->lab_check_loss) {
+        uvm_gpu_t *other;
+
+        if (nv_lab_lost(gpu->parent->lab_loss)) {
+            status = NV_ERR_GPU_IS_LOST;
+            goto done;
+        }
+        for_each_va_space_gpu(other, va_space) {
+            atomic_t *domain = gpu->parent->lab_loss ? gpu->parent->lab_loss : other->parent->lab_loss;
+
+            if (!domain)
+                continue;
+            if (nv_lab_lost(domain) || (va_space->lab_peer_hold && va_space->lab_peer_hold != domain)) {
+                status = NV_ERR_GPU_IS_LOST;
+                goto done;
+            }
+            if (!va_space->lab_peer_hold) {
+                if (!nv_lab_va_hold(domain)) {
+                    status = NV_ERR_GPU_IS_LOST;
+                    goto done;
+                }
+                va_space->lab_peer_hold = domain;
+                lab_acquired = true;
+            }
+        }
     }
 
     if (!uvm_processor_mask_get_gpu_count(&va_space->registered_gpus)) {
@@ -887,6 +953,13 @@ NV_STATUS uvm_va_space_register_gpu(uvm_va_space_t *va_space,
         UVM_ASSERT(gpu->mem_info.size == 0);
         va_space->num_integrated_gpus++;
         uvm_processor_mask_set(&va_space->integrated_gpus, gpu->id);
+    }
+
+    // Do not attempt containment for pageable migrations via HMM.
+    if (gpu->parent->lab_loss && va_space->pageable.migrations_enabled &&
+        uvm_hmm_is_enabled(va_space) && !nv_lab_share(gpu->parent->lab_loss)) {
+        status = NV_ERR_GPU_IS_LOST;
+        goto done;
     }
 
     // The VA space's mm is being torn down, so don't allow more work
@@ -1022,6 +1095,10 @@ cleanup:
     uvm_processor_mask_cache_free(peers_to_release);
 
 done:
+    if (status != NV_OK && lab_acquired) {
+        nv_lab_va_put(va_space->lab_peer_hold);
+        va_space->lab_peer_hold = NULL;
+    }
     UVM_ASSERT(va_space_check_processors_masks(va_space));
 
     uvm_va_space_up_write(va_space);
@@ -1048,6 +1125,7 @@ NV_STATUS uvm_va_space_unregister_gpu(uvm_va_space_t *va_space, const NvProcesso
     uvm_processor_mask_t *peers_to_release;
     LIST_HEAD(deferred_free_list);
     bool disable_access_counters = false;
+    atomic_t *lab_release = NULL;
 
     // Stopping channels requires holding the VA space lock in read mode, so do
     // it first. We start in write mode then drop to read in order to flush out
@@ -1126,6 +1204,10 @@ NV_STATUS uvm_va_space_unregister_gpu(uvm_va_space_t *va_space, const NvProcesso
 
     // This will call disable_peers for all GPU's peers, including NVLink
     unregister_gpu(va_space, gpu, mm, &deferred_free_list, peers_to_release);
+    if (gpu->parent->lab_loss && va_space->lab_peer_hold == gpu->parent->lab_loss) {
+        lab_release = va_space->lab_peer_hold;
+        va_space->lab_peer_hold = NULL;
+    }
 
     UVM_ASSERT(uvm_processor_mask_test(&va_space->gpu_unregister_in_progress, gpu->id));
     uvm_processor_mask_clear(&va_space->gpu_unregister_in_progress, gpu->id);
@@ -1156,6 +1238,7 @@ NV_STATUS uvm_va_space_unregister_gpu(uvm_va_space_t *va_space, const NvProcesso
 
     uvm_processor_mask_cache_free(peers_to_release);
 
+    nv_lab_va_put(lab_release);
     uvm_gpu_release_locked(gpu);
 
     uvm_mutex_unlock(&g_uvm_global.global_lock);
@@ -1296,6 +1379,9 @@ static NV_STATUS enable_peers(uvm_va_space_t *va_space, uvm_gpu_t *gpu0, uvm_gpu
     LIST_HEAD(deferred_free_list);
 
     uvm_assert_rwsem_locked_write(&va_space->lock);
+
+    if (!nv_lab_pair_open(gpu0->parent->lab_loss, gpu1->parent->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
 
     // We know the GPUs were retained already, so now verify that they've been
     // registered by this specific VA space.
@@ -2681,6 +2767,11 @@ static vm_fault_t uvm_va_space_cpu_fault(uvm_va_space_t *va_space, struct vm_fau
         }
 
         uvm_va_space_down_read(va_space);
+
+        if (lab_va_lost_locked(va_space)) {
+            status = NV_ERR_GPU_IS_LOST;
+            break;
+        }
 
         if (do_sleep)
             uvm_tools_record_throttling_end(va_space, fault_addr, UVM_ID_CPU);

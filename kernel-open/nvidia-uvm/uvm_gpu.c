@@ -562,6 +562,27 @@ static const char *uvm_gpu_link_type_string(uvm_gpu_link_type_t link_type)
     }
 }
 
+static const char *lab_loss_name(atomic_t *state)
+{
+    if (!state)
+        return "off";
+
+    switch (atomic_read(state)) {
+        case NV_LAB_INDEPENDENT:
+            return "independent";
+        case NV_LAB_SHARED:
+            return "shared";
+        case NV_LAB_LOST:
+            return "lost";
+        case NV_LAB_LOST_SHARED:
+            return "lost-shared";
+        case NV_LAB_OFF:
+            return "off";
+        default:
+            return "peer-active";
+    }
+}
+
 static void gpu_info_print_common(uvm_gpu_t *gpu, struct seq_file *s)
 {
     const UvmGpuInfo *gpu_info = &gpu->parent->rm_info;
@@ -575,6 +596,12 @@ static void gpu_info_print_common(uvm_gpu_t *gpu, struct seq_file *s)
 
     UVM_SEQ_OR_DBG_PRINT(s, "GPU %s\n", uvm_gpu_name(gpu));
     UVM_SEQ_OR_DBG_PRINT(s, "retained_count                         %llu\n", uvm_gpu_retained_count(gpu));
+    if (uvm_lab_loss_target) {
+        UVM_SEQ_OR_DBG_PRINT(s, "lab_peer_count                         %u\n",
+                             (unsigned)uvm_processor_mask_get_gpu_count(&gpu->peer_info.peer_gpu_mask));
+        UVM_SEQ_OR_DBG_PRINT(s, "lab_xid79_scope                        %s\n",
+                             lab_loss_name(READ_ONCE(gpu->parent->lab_loss)));
+    }
     UVM_SEQ_OR_DBG_PRINT(s, "ecc                                    %s\n", gpu->ecc.enabled ? "enabled" : "disabled");
     UVM_SEQ_OR_DBG_PRINT(s, "nvlink status and recovery             %s\n",
                          gpu->nvlink_status.enabled ? "enabled" : "disabled");
@@ -1008,6 +1035,88 @@ static void uvm_parent_gpu_uuid_string(char *buffer, const NvProcessorUuid *uuid
 {
     memcpy(buffer, UVM_PARENT_GPU_UUID_PREFIX, sizeof(UVM_PARENT_GPU_UUID_PREFIX) - 1);
     uvm_uuid_string(buffer + sizeof(UVM_PARENT_GPU_UUID_PREFIX) - 1, uuid);
+}
+
+// One explicit endpoint, physical UUID and downstream port per module load.
+// The default is stock behaviour. Do not infer isolation from a device index.
+char *uvm_lab_loss_target;
+module_param(uvm_lab_loss_target, charp, 0444);
+MODULE_PARM_DESC(uvm_lab_loss_target, "Experimental independent Xid 79 containment: GPU-uuid@BDF/port-BDF");
+
+// A static PCIe BAR1 peer handle is capability metadata. Actual multi-GPU
+// users take VA holds. Other link types are outside this experiment.
+static bool lab_passive_bar1(uvm_gpu_t *gpu)
+{
+    uvm_gpu_t *other;
+
+    uvm_assert_mutex_locked(&g_uvm_global.global_lock);
+    for_each_gpu_in_mask(other, &gpu->peer_info.peer_gpu_mask) {
+        if (uvm_parent_gpu_peer_link_type(gpu->parent, other->parent) != UVM_GPU_LINK_PCIE_BAR1 ||
+            nv_lab_lost(other->parent->lab_loss))
+            return false;
+    }
+
+    return true;
+}
+
+static void lab_arm_loss(uvm_gpu_t *gpu)
+{
+    uvm_parent_gpu_t *parent = gpu->parent;
+    struct pci_dev *pdev = parent->pci_dev;
+    struct pci_dev *port;
+    char uuid[UVM_PARENT_GPU_UUID_STRING_LENGTH];
+    char name[96];
+    atomic_t *state;
+    int pos;
+    u16 control, dpc_status;
+
+    if (uvm_lab_loss_target && pdev) {
+        pr_info("UVM lab: %s vf=%u virt=%u smc=%u sim=%u cc=%u tests=%u integrated=%u numa=%u peers=%u\n",
+                pci_name(pdev), (unsigned)pdev->is_virtfn, (unsigned)parent->virt_mode,
+                (unsigned)parent->smc.enabled, (unsigned)parent->rm_info.isSimulated,
+                (unsigned)g_uvm_global.conf_computing_enabled, (unsigned)uvm_enable_builtin_tests,
+                (unsigned)parent->is_integrated_gpu, (unsigned)gpu->mem_info.numa.enabled,
+                (unsigned)!uvm_processor_mask_empty(&gpu->peer_info.peer_gpu_mask));
+    }
+
+    if (!uvm_lab_loss_target || !pdev || pdev->vendor != 0x10de || pdev->device != 0x2b85 ||
+        pdev->is_virtfn || parent->virt_mode != UVM_VIRT_MODE_NONE || parent->smc.enabled ||
+        parent->rm_info.isSimulated || g_uvm_global.conf_computing_enabled || uvm_enable_builtin_tests ||
+        parent->is_integrated_gpu || gpu->mem_info.numa.enabled ||
+        !lab_passive_bar1(gpu))
+        return;
+
+    port = pci_upstream_bridge(pdev);
+    if (!port || port->vendor != 0x11f8 || port->device != 0x4052 ||
+        pci_pcie_type(port) != PCI_EXP_TYPE_DOWNSTREAM)
+        return;
+
+    uvm_parent_gpu_uuid_string(uuid, &parent->uuid);
+    snprintf(name, sizeof(name), "%s@%s/%s", uuid, pci_name(pdev), pci_name(port));
+    pr_info("UVM lab: observed endpoint %s\n", name);
+    if (strcmp(name, uvm_lab_loss_target))
+        return;
+
+    pos = pci_find_ext_capability(port, PCI_EXT_CAP_ID_DPC);
+    if (!pos || pci_read_config_word(port, pos + PCI_EXP_DPC_CTL, &control) ||
+        (control & (PCI_EXP_DPC_CTL_EN_FATAL | PCI_EXP_DPC_CTL_EN_NONFATAL | PCI_EXP_DPC_CTL_INT_EN)) !=
+            (PCI_EXP_DPC_CTL_EN_FATAL | PCI_EXP_DPC_CTL_INT_EN) ||
+        pci_read_config_word(port, pos + PCI_EXP_DPC_STATUS, &dpc_status) ||
+        (dpc_status & PCI_EXP_DPC_STATUS_TRIGGER)) {
+        pr_warn("UVM lab: DPC readiness failed for %s\n", name);
+        return;
+    }
+
+    state = nvUvmInterfaceLabLossState(pdev);
+    if (!state) {
+        pr_warn("UVM lab: device lifetime unavailable for %s\n", name);
+        return;
+    }
+
+    // Publish before allowing RM to claim this particular loss domain.
+    WRITE_ONCE(parent->lab_loss, state);
+    if (atomic_cmpxchg(state, NV_LAB_OFF, NV_LAB_INDEPENDENT) == NV_LAB_OFF)
+        pr_info("UVM lab: independent Xid 79 candidate %s\n", name);
 }
 
 static void uvm_gpu_uuid_string(char *buffer, const NvProcessorUuid *uuid)
@@ -1727,7 +1836,8 @@ static void sync_parent_gpu_trackers(uvm_parent_gpu_t *parent_gpu,
         uvm_parent_gpu_replayable_faults_isr_unlock(parent_gpu);
 
         if (status != NV_OK)
-            UVM_ASSERT(status == uvm_global_get_status());
+            UVM_ASSERT(status == uvm_global_get_status() ||
+                       (status == NV_ERR_GPU_IS_LOST && nv_lab_lost(parent_gpu->lab_loss)));
     }
 
     // Sync the clear_faulted tracker since it inherits dependencies from the
@@ -1738,7 +1848,8 @@ static void sync_parent_gpu_trackers(uvm_parent_gpu_t *parent_gpu,
         uvm_parent_gpu_non_replayable_faults_isr_unlock(parent_gpu);
 
         if (status != NV_OK)
-            UVM_ASSERT(status == uvm_global_get_status());
+            UVM_ASSERT(status == uvm_global_get_status() ||
+                       (status == NV_ERR_GPU_IS_LOST && nv_lab_lost(parent_gpu->lab_loss)));
     }
 
     // Sync the access counter clear tracker too.
@@ -1748,7 +1859,8 @@ static void sync_parent_gpu_trackers(uvm_parent_gpu_t *parent_gpu,
         uvm_mutex_unlock(&parent_gpu->access_counters.clear_tracker_lock);
 
         if (status != NV_OK)
-            UVM_ASSERT(status == uvm_global_get_status());
+            UVM_ASSERT(status == uvm_global_get_status() ||
+                       (status == NV_ERR_GPU_IS_LOST && nv_lab_lost(parent_gpu->lab_loss)));
 
         if (parent_gpu->access_counters_serialize_clear_ops_by_type) {
             uvm_access_counter_clear_op_t op;
@@ -1757,7 +1869,8 @@ static void sync_parent_gpu_trackers(uvm_parent_gpu_t *parent_gpu,
                 status = uvm_tracker_wait(&parent_gpu->access_counters.serialize_clear_tracker[op]);
 
                 if (status != NV_OK)
-                    UVM_ASSERT(status == uvm_global_get_status());
+                    UVM_ASSERT(status == uvm_global_get_status() ||
+                               (status == NV_ERR_GPU_IS_LOST && nv_lab_lost(parent_gpu->lab_loss)));
             }
             uvm_mutex_unlock(&parent_gpu->access_counters.serialize_clear_lock);
         }
@@ -1818,6 +1931,8 @@ static void deinit_parent_gpu(uvm_parent_gpu_t *parent_gpu)
 
     // After calling nvUvmInterfaceUnregisterGpu() the reference to pci_dev may
     // not be valid any more so clear it ahead of time.
+    nv_lab_disarm(parent_gpu->lab_loss);
+    parent_gpu->lab_loss = NULL;
     parent_gpu->pci_dev = NULL;
 
     deinit_parent_procfs_dir(parent_gpu);
@@ -2463,6 +2578,10 @@ static NV_STATUS parent_peers_init(uvm_parent_gpu_t *parent_gpu0,
 
     UVM_ASSERT(parent_peer_caps->ref_count == 0);
 
+    // Mapping discovery alone does not grant a process peer access.
+    if (!nv_lab_pair_open(parent_gpu0->lab_loss, parent_gpu1->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
+
     status = create_parent_p2p_object(parent_gpu0, parent_gpu1, &p2p_handle);
     if (status != NV_OK)
         return status;
@@ -2473,6 +2592,13 @@ static NV_STATUS parent_peers_init(uvm_parent_gpu_t *parent_gpu0,
 
     // check for peer-to-peer compatibility (PCI-E or NvLink).
     link_type = get_gpu_link_type(p2p_caps_params.p2pLink);
+    if (!nv_lab_pair_open(parent_gpu0->lab_loss, parent_gpu1->lab_loss) ||
+        (link_type != UVM_GPU_LINK_PCIE_BAR1 &&
+         (!nv_lab_share(parent_gpu0->lab_loss) || !nv_lab_share(parent_gpu1->lab_loss)))) {
+        status = NV_ERR_GPU_IS_LOST;
+        goto cleanup;
+    }
+
     if (link_type == UVM_GPU_LINK_INVALID || link_type == UVM_GPU_LINK_C2C) {
         status = NV_ERR_NOT_SUPPORTED;
         goto cleanup;
@@ -2571,6 +2697,9 @@ static NV_STATUS peers_init(uvm_gpu_t *gpu0, uvm_gpu_t *gpu1, uvm_gpu_peer_t *pe
     uvm_assert_mutex_locked(&g_uvm_global.global_lock);
     UVM_ASSERT(peer_caps->ref_count == 0);
 
+    if (!nv_lab_pair_open(gpu0->parent->lab_loss, gpu1->parent->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
+
     status = parent_peers_retain(gpu0->parent, gpu1->parent);
     if (status != NV_OK)
         return status;
@@ -2583,6 +2712,12 @@ static NV_STATUS peers_init(uvm_gpu_t *gpu0, uvm_gpu_t *gpu1, uvm_gpu_peer_t *pe
     status = uvm_mmu_create_peer_identity_mappings(gpu1, gpu0);
     if (status != NV_OK)
         goto cleanup_mappings;
+
+    if (!nv_lab_pair_open(gpu0->parent->lab_loss, gpu1->parent->lab_loss)) {
+        uvm_mmu_destroy_peer_identity_mappings(gpu1, gpu0);
+        status = NV_ERR_GPU_IS_LOST;
+        goto cleanup_mappings;
+    }
 
     peer_caps->ref_count = 1;
 
@@ -2615,6 +2750,9 @@ static NV_STATUS peers_retain(uvm_gpu_t *gpu0, uvm_gpu_t *gpu1)
     uvm_gpu_peer_t *peer_caps = gpu_peer_caps(gpu0, gpu1);
     NV_STATUS status = NV_OK;
 
+    if (!nv_lab_pair_open(gpu0->parent->lab_loss, gpu1->parent->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
+
     if (peer_caps->ref_count == 0)
         status = peers_init(gpu0, gpu1, peer_caps);
     else
@@ -2644,10 +2782,13 @@ static void peers_destroy(uvm_gpu_t *gpu0, uvm_gpu_t *gpu1, uvm_gpu_peer_t *peer
     // unregister, because access counter processing might still be using GPU
     // IDs queried from the peer table above which are about to be removed from
     // the global table.
-    if (gpu0->parent->access_counters_supported)
+    if (gpu0->parent->access_counters_supported && !nv_lab_lost(gpu0->parent->lab_loss))
         uvm_parent_gpu_access_counter_buffer_flush(gpu0->parent);
-    if (gpu1->parent->access_counters_supported)
+    if (gpu1->parent->access_counters_supported && !nv_lab_lost(gpu1->parent->lab_loss))
         uvm_parent_gpu_access_counter_buffer_flush(gpu1->parent);
+    if (!nv_lab_pair_open(gpu0->parent->lab_loss, gpu1->parent->lab_loss))
+        pr_info("UVM lab: retired loss-affected peer mappings %s and %s\n",
+                uvm_gpu_name(gpu0), uvm_gpu_name(gpu1));
 
     parent_peers_release(gpu0->parent, gpu1->parent);
 
@@ -2698,6 +2839,10 @@ static NV_STATUS parent_peers_discover_static_link(uvm_parent_gpu_t *parent_gpu)
         UvmGpuP2PCapsParams p2p_caps_params;
 
         if (other_parent_gpu == parent_gpu)
+            continue;
+
+        // Do not touch a disappearing device when registering another GPU.
+        if (nv_lab_lost(other_parent_gpu->lab_loss))
             continue;
 
         status = get_parent_p2p_caps(parent_gpu, other_parent_gpu, &p2p_caps_params);
@@ -2846,12 +2991,25 @@ static void remove_gpu(uvm_gpu_t *gpu)
         UVM_ASSERT(status == NV_OK);
     }
 
+    // No unmap in the IRQ callback. The last retained target client has
+    // stopped its channels. Destroy both directions through normal teardown.
+    if (nv_lab_lost(parent_gpu->lab_loss))
+        pr_info("UVM lab: draining peer handles for %s\n", uvm_gpu_name(gpu));
+
     // NVLINK peers must be removed and the relevant access counter buffers must
     // be flushed before removing this GPU from the global table.
     peers_destroy_static_link(gpu);
 
     if (free_parent)
         parent_peers_destroy_static_link(parent_gpu);
+
+    if (nv_lab_lost(parent_gpu->lab_loss)) {
+        bool empty = uvm_processor_mask_empty(&gpu->peer_info.peer_gpu_mask);
+
+        pr_info("UVM lab: peer teardown %s, empty=%u\n", uvm_gpu_name(gpu), (unsigned)empty);
+        if (!empty)
+            uvm_global_set_fatal_error(NV_ERR_RC_ERROR);
+    }
 
     // uvm_mem_free and other uvm_mem APIs invoked by the Confidential Compute
     // deinitialization must be called before the GPU is removed from the global
@@ -3033,6 +3191,9 @@ static NV_STATUS add_gpu(const NvProcessorUuid *gpu_uuid,
             goto error_retained;
     }
 
+    if (alloc_parent)
+        lab_arm_loss(gpu);
+
     *gpu_out = gpu;
 
     return NV_OK;
@@ -3082,12 +3243,23 @@ static NV_STATUS gpu_retain_by_uuid_locked(const NvProcessorUuid *gpu_uuid,
     uvm_assert_mutex_locked(&g_uvm_global.global_lock);
 
     parent_gpu = uvm_parent_gpu_get_by_uuid_locked(gpu_uuid);
+    if (parent_gpu && nv_lab_lost(parent_gpu->lab_loss)) {
+        status = NV_ERR_GPU_IS_LOST;
+        goto error_free_gpu_info;
+    }
 
     if (parent_gpu == NULL) {
         // If this is the first time the UUID is seen, register it on RM
         status = uvm_rm_locked_call(nvUvmInterfaceRegisterGpu(gpu_uuid, &gpu_platform_info));
         if (status != NV_OK)
             goto error_free_gpu_info;
+
+        // Closing the last VA space does not make a lost PCI instance safe.
+        if (uvm_lab_loss_target && gpu_platform_info.pci_dev &&
+            nv_lab_lost(nvUvmInterfaceLabLossState(gpu_platform_info.pci_dev))) {
+            status = NV_ERR_GPU_IS_LOST;
+            goto error_unregister;
+        }
     }
 
     status = uvm_rm_locked_call(nvUvmInterfaceGetGpuInfo(gpu_uuid, &client_info, gpu_info));

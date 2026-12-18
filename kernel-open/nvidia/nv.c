@@ -54,6 +54,71 @@
 #include "nv-kthread-q.h"
 #include "nv-dmabuf.h"
 #include "nv-caps-imex.h"
+#include "nv-uvm-lab-loss.h"
+
+// Only invoked for an RM-confirmed Xid 79 on a disconnected UVM channel.
+// The notification path can run at interrupt level. No allocations, PCI
+// reads, GPU calls, mutexes, or callbacks into an unloadable UVM module.
+NvBool NV_API_CALL nv_lab_uvm_contain_lost_channel(void *os_info);
+NvBool NV_API_CALL nv_lab_uvm_contain_lost_channel(void *os_info)
+{
+    nv_state_t *nv = os_info;
+    nv_linux_state_t *nvl;
+
+    if (nv == NULL)
+        return NV_FALSE;
+
+    nvl = NV_GET_NVL_FROM_NV_STATE(nv);
+    if (nvl == NULL || NV_STATE_PTR(nvl) != nv || !nvl->pci_dev)
+        return NV_FALSE;
+
+    return nv_lab_claim_loss(&nvl->lab_uvm_loss) ? NV_TRUE : NV_FALSE;
+}
+
+// Called only for a disconnected RM object, before the two stall-service
+// entry points touch BAR0. Never infer loss from an all-ones read alone.
+static atomic64_t nv_lab_intr_skips = ATOMIC64_INIT(0);
+static int nv_lab_intr_get(char *buf, const struct kernel_param *kp)
+{
+    return scnprintf(buf, PAGE_SIZE, "%lld\n", (long long)atomic64_read(&nv_lab_intr_skips));
+}
+static const struct kernel_param_ops nv_lab_intr_ops = { .get = nv_lab_intr_get };
+module_param_cb(lab_intr_skips, &nv_lab_intr_ops, NULL, 0444);
+MODULE_PARM_DESC(lab_intr_skips, "Stall polls avoided on an independently disconnected GPU");
+
+NvBool NV_API_CALL nv_lab_skip_lost_stall(void *os_info);
+NvBool NV_API_CALL nv_lab_skip_lost_stall(void *os_info)
+{
+    nv_state_t *nv = os_info;
+    nv_linux_state_t *nvl;
+
+    if (!nv)
+        return NV_FALSE;
+    nvl = NV_GET_NVL_FROM_NV_STATE(nv);
+    if (!nvl || NV_STATE_PTR(nvl) != nv ||
+        atomic_read(&nvl->lab_uvm_loss) != NV_LAB_LOST)
+        return NV_FALSE;
+    atomic64_inc(&nv_lab_intr_skips);
+    if (!atomic_xchg(&nvl->lab_stall_reported, 1))
+        pr_warn("NVRM: lab: skipping stall polling on independent Xid 79 device %s\n",
+                dev_name(nvl->dev));
+    return NV_TRUE;
+}
+
+// The caller has a successful nvUvmInterfaceRegisterGpu reference. Never
+// cache this address beyond nvUvmInterfaceUnregisterGpu.
+atomic_t *nvUvmInterfaceLabLossState(struct pci_dev *pdev)
+{
+    nv_linux_state_t *nvl = pci_get_drvdata(pdev);
+
+    // The eGPU path permits removal with live clients. Only retain the
+    // embedded state on devices that wait for the usage count to drain.
+    if (!nvl || nvl->pci_dev != pdev || nvl->nv_state.is_external_gpu)
+        return NULL;
+
+    return &nvl->lab_uvm_loss;
+}
+EXPORT_SYMBOL(nvUvmInterfaceLabLossState);
 
 /*
  * Commit aefb2f2e619b ("x86/bugs: Rename CONFIG_RETPOLINE =>

@@ -139,6 +139,15 @@ NV_STATUS uvm_tracker_add_entry(uvm_tracker_t *tracker, uvm_tracker_entry_t *new
     uvm_tracker_entry_t *tracker_entry;
 
     for_each_tracker_entry(tracker_entry, tracker) {
+        // A tracker may outlive its originating VA space. Never silently
+        // discard a healthy GPU's outstanding entries on another GPU's loss.
+        if (unlikely(uvm_lab_loss_target) && tracker_entry->channel && new_entry->channel &&
+            uvm_tracker_entry_gpu(tracker_entry) != uvm_tracker_entry_gpu(new_entry)) {
+            if (!nv_lab_share(uvm_tracker_entry_gpu(tracker_entry)->parent->lab_loss) ||
+                !nv_lab_share(uvm_tracker_entry_gpu(new_entry)->parent->lab_loss))
+                uvm_global_set_fatal_error(NV_ERR_RC_ERROR);
+        }
+
         if (tracker_entry->channel == new_entry->channel) {
             tracker_entry->value = max(tracker_entry->value, new_entry->value);
             return NV_OK;
@@ -313,7 +322,7 @@ static NV_STATUS wait_for_entry_with_spin(uvm_tracker_entry_t *tracker_entry, uv
     }
 
     if (status != NV_OK) {
-        UVM_ASSERT(status == uvm_global_get_status());
+        UVM_ASSERT(status == uvm_global_get_status() || status == NV_ERR_GPU_IS_LOST);
         tracker_entry->channel = NULL;
         tracker_entry->value = 0;
     }
@@ -342,7 +351,7 @@ NV_STATUS uvm_tracker_wait(uvm_tracker_t *tracker)
     }
 
     if (status != NV_OK) {
-        UVM_ASSERT(status == uvm_global_get_status());
+        UVM_ASSERT(status == uvm_global_get_status() || status == NV_ERR_GPU_IS_LOST);
 
         // Just clear the tracker without printing anything extra. If one of the
         // entries from this tracker caused a channel error,
@@ -378,7 +387,7 @@ NV_STATUS uvm_tracker_wait_for_other_gpus(uvm_tracker_t *tracker, uvm_gpu_t *gpu
         uvm_tracker_remove_completed(tracker);
     }
     else {
-        UVM_ASSERT(status == uvm_global_get_status());
+        UVM_ASSERT(status == uvm_global_get_status() || status == NV_ERR_GPU_IS_LOST);
         uvm_tracker_clear(tracker);
     }
 

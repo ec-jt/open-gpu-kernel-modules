@@ -770,6 +770,8 @@ static int uvm_mmap(struct file *filp, struct vm_area_struct *vma)
     switch (uvm_fd_type(filp, &fd_type_ptr)) {
         case UVM_FD_VA_SPACE:
             va_space = (uvm_va_space_t *)fd_type_ptr;
+            if (uvm_lab_va_lost(va_space))
+                return -EIO;
             break;
 
         case UVM_FD_TEST:

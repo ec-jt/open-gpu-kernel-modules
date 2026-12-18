@@ -27,6 +27,8 @@
 #include "nv-linux.h"
 #include "nv-reg.h"
 #include <linux/iommu.h>
+#include <linux/device.h>
+#include <linux/moduleparam.h>
 
 #if IS_ENABLED(CONFIG_DRM)
 #include <drm/drm_device.h>
@@ -46,6 +48,132 @@
               ## __VA_ARGS__)
 
 NvU32 nv_dma_remap_peer_mmio = NV_DMA_REMAP_PEER_MMIO_ENABLE;
+
+/*
+ * A system-memory mapping can outlive its PCI function. In particular a
+ * surviving UVM semaphore pool may drop the last RM reference only when its
+ * owner exits. A newly enumerated device at the same BDF is not the device
+ * which performed the map. Keep the original device alive until after the
+ * matching DMA API call (including rollback of partially mapped SG lists).
+ * This does not give permission to submit new DMA to a removed device.
+ */
+static atomic64_t nv_lab_dma_acquired = ATOMIC64_INIT(0);
+static atomic64_t nv_lab_dma_released = ATOMIC64_INIT(0);
+static atomic64_t nv_lab_dma_rollback = ATOMIC64_INIT(0);
+static atomic64_t nv_lab_dma_detached = ATOMIC64_INIT(0);
+
+static LIST_HEAD(nv_lab_dma_live);
+static DEFINE_SPINLOCK(nv_lab_dma_lock);
+static atomic64_t nv_lab_dma_orphan = ATOMIC64_INIT(0);
+
+// Read-only attribution. Buckets distinguish old and new device objects
+// at a reused PCI address. No addresses or kernel pointers are exported.
+static int nv_lab_dma_owners_get(char *buf, const struct kernel_param *kp)
+{
+    struct bucket {
+        struct device *dev;
+        NvU64 first, last;
+        unsigned int count;
+    } a[24] = { 0 };
+    nv_dma_map_t *m;
+    unsigned long irq_flags;
+    unsigned int n = 0, i, overflow = 0;
+    int used = 0;
+    spin_lock_irqsave(&nv_lab_dma_lock, irq_flags);
+    list_for_each_entry(m, &nv_lab_dma_live, lab_link)
+    {
+        for (i = 0; i < n && a[i].dev != m->dev; i++)
+            ;
+        if (i == ARRAY_SIZE(a)) {
+            overflow++;
+            continue;
+        }
+        if (i == n) {
+            a[i].dev = m->dev;
+            a[i].first = a[i].last = m->lab_seq;
+            n++;
+        }
+        a[i].first = min(a[i].first, m->lab_seq);
+        a[i].last = max(a[i].last, m->lab_seq);
+        a[i].count++;
+    }
+    for (i = 0; i < n; i++)
+        used += scnprintf(buf + used, PAGE_SIZE - used, "%s %u %u %llu %llu\n",
+                          dev_name(a[i].dev), !!device_is_registered(a[i].dev),
+                          a[i].count, (unsigned long long)a[i].first,
+                          (unsigned long long)a[i].last);
+    spin_unlock_irqrestore(&nv_lab_dma_lock, irq_flags);
+    return used + scnprintf(buf + used, PAGE_SIZE - used, "overflow=%u no_gpu_unmaps=%lld\n",
+                            overflow, (long long)atomic64_read(&nv_lab_dma_orphan));
+}
+static const struct kernel_param_ops nv_lab_dma_owners_ops = { .get = nv_lab_dma_owners_get };
+module_param_cb(lab_dma_owners, &nv_lab_dma_owners_ops, NULL, 0400);
+MODULE_PARM_DESC(lab_dma_owners, "Device name, registration state, live DMA count and sequence range");
+
+static int nv_lab_dma_stats_get(char *buf, const struct kernel_param *kp)
+{
+    return scnprintf(buf, PAGE_SIZE,
+                     "acquired=%lld released=%lld rollback=%lld detached=%lld\n",
+                     (long long)atomic64_read(&nv_lab_dma_acquired),
+                     (long long)atomic64_read(&nv_lab_dma_released),
+                     (long long)atomic64_read(&nv_lab_dma_rollback),
+                     (long long)atomic64_read(&nv_lab_dma_detached));
+}
+
+static const struct kernel_param_ops nv_lab_dma_stats_ops = {
+    .get = nv_lab_dma_stats_get,
+};
+module_param_cb(lab_dma_stats, &nv_lab_dma_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(lab_dma_stats, "DMA owner reference counters for the live recovery trial");
+
+static NV_STATUS nv_dma_map_new(nv_dma_device_t *dma_dev, nv_dma_map_t **out)
+{
+    nv_dma_map_t *map;
+    NV_STATUS status;
+
+    if (!dma_dev || !dma_dev->dev)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    status = os_alloc_mem((void **)&map, sizeof(*map));
+    if (status != NV_OK)
+        return status;
+
+    map->dev = get_device(dma_dev->dev);
+    if (!map->dev)
+    {
+        os_free_mem(map);
+        return NV_ERR_INVALID_STATE;
+    }
+
+    {
+        unsigned long irq_flags;
+        map->lab_seq = atomic64_inc_return(&nv_lab_dma_acquired);
+        spin_lock_irqsave(&nv_lab_dma_lock, irq_flags);
+        list_add(&map->lab_link, &nv_lab_dma_live);
+        spin_unlock_irqrestore(&nv_lab_dma_lock, irq_flags);
+    }
+    *out = map;
+    return NV_OK;
+}
+
+static void nv_dma_map_delete(nv_dma_map_t *map, NvBool rollback)
+{
+    struct device *owner = map->dev;
+    unsigned long irq_flags;
+
+    spin_lock_irqsave(&nv_lab_dma_lock, irq_flags);
+    list_del(&map->lab_link);
+    spin_unlock_irqrestore(&nv_lab_dma_lock, irq_flags);
+
+    if (rollback)
+        atomic64_inc(&nv_lab_dma_rollback);
+    else if (!device_is_registered(owner))
+        atomic64_inc(&nv_lab_dma_detached);
+
+    os_free_mem(map);
+    put_device(owner);
+    atomic64_inc(&nv_lab_dma_released);
+}
 
 NV_STATUS   nv_create_dma_map_scatterlist (nv_dma_map_t *dma_map);
 void        nv_destroy_dma_map_scatterlist(nv_dma_map_t *dma_map);
@@ -474,15 +602,10 @@ NV_STATUS NV_API_CALL nv_dma_map_sgt(
         return NV_ERR_INVALID_REQUEST;
     }
 
-    status = os_alloc_mem((void **)&dma_map, sizeof(nv_dma_map_t));
+    status = nv_dma_map_new(dma_dev, &dma_map);
     if (status != NV_OK)
-    {
-        NV_DMA_DEV_PRINTF(NV_DBG_ERRORS, dma_dev,
-                "Failed to allocate nv_dma_map_t!\n");
         return status;
-    }
 
-    dma_map->dev = dma_dev->dev;
     dma_map->pages = NULL;
     dma_map->import_sgt = (struct sg_table *) *priv;
     dma_map->page_count = page_count;
@@ -496,7 +619,7 @@ NV_STATUS NV_API_CALL nv_dma_map_sgt(
 
     if (status != NV_OK)
     {
-        os_free_mem(dma_map);
+        nv_dma_map_delete(dma_map, NV_TRUE);
     }
     else
     {
@@ -524,7 +647,7 @@ static NV_STATUS NV_API_CALL nv_dma_unmap_sgt(
 
     nv_dma_unmap_scatterlist(dma_map);
 
-    os_free_mem(dma_map);
+    nv_dma_map_delete(dma_map, NV_FALSE);
 
     return NV_OK;
 }
@@ -559,15 +682,10 @@ static NV_STATUS NV_API_CALL nv_dma_map_pages(
         return NV_ERR_INVALID_REQUEST;
     }
 
-    status = os_alloc_mem((void **)&dma_map, sizeof(nv_dma_map_t));
+    status = nv_dma_map_new(dma_dev, &dma_map);
     if (status != NV_OK)
-    {
-        NV_DMA_DEV_PRINTF(NV_DBG_ERRORS, dma_dev,
-                "Failed to allocate nv_dma_map_t!\n");
         return status;
-    }
 
-    dma_map->dev = dma_dev->dev;
     dma_map->pages = *priv;
     dma_map->import_sgt = NULL;
     dma_map->page_count = page_count;
@@ -594,7 +712,7 @@ static NV_STATUS NV_API_CALL nv_dma_map_pages(
 
     if (status != NV_OK)
     {
-        os_free_mem(dma_map);
+        nv_dma_map_delete(dma_map, NV_TRUE);
     }
     else
     {
@@ -650,7 +768,7 @@ static NV_STATUS NV_API_CALL nv_dma_unmap_pages(
         nv_dma_unmap_scatterlist(dma_map);
     }
 
-    os_free_mem(dma_map);
+    nv_dma_map_delete(dma_map, NV_FALSE);
 
     return NV_OK;
 }
@@ -769,17 +887,21 @@ NV_STATUS NV_API_CALL nv_dma_unmap_alloc
 {
     NV_STATUS status = NV_OK;
     nv_dma_map_t *dma_map;
+    nv_dma_device_t owner = { 0 };
 
-    if (priv == NULL)
+    if (priv == NULL || *priv == NULL)
     {
         return NV_ERR_NOT_SUPPORTED;
     }
 
     dma_map = *priv;
+    /* RM can resolve the reused GPU ID to a different PCI function. Even
+     * diagnostics must use the original, pinned owner during unmap. */
+    owner.dev = dma_map->dev;
 
     if (!dma_map->import_sgt)
     {
-        status = nv_dma_unmap_pages(dma_dev, page_count, va_array, priv);
+        status = nv_dma_unmap_pages(&owner, page_count, va_array, priv);
         if (status != NV_OK)
         {
             /*
@@ -794,9 +916,11 @@ NV_STATUS NV_API_CALL nv_dma_unmap_alloc
         /* Free the struct page * array allocated by nv_dma_map_alloc() */
         os_free_mem(*priv);
     } else {
-        status = nv_dma_unmap_sgt(dma_dev, priv);
+        status = nv_dma_unmap_sgt(&owner, priv);
     }
 
+    if (status == NV_OK && !dma_dev)
+        atomic64_inc(&nv_lab_dma_orphan);
     return status;
 }
 

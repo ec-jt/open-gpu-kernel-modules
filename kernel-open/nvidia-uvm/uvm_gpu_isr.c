@@ -243,7 +243,7 @@ static NV_STATUS uvm_isr_top_half(const NvProcessorUuid *gpu_uuid)
 
     parent_gpu = uvm_parent_gpu_get_by_uuid_locked(gpu_uuid);
 
-    if (parent_gpu == NULL) {
+    if (parent_gpu == NULL || nv_lab_lost(READ_ONCE(parent_gpu->lab_loss))) {
         uvm_spin_unlock_irqrestore(&g_uvm_global.gpu_table_lock);
         return NV_ERR_NO_INTR_PENDING;
     }

@@ -1597,6 +1597,17 @@ _intrServiceStallExactList
 }
 
 
+// Keep the stock assert and register probe for attached devices, an
+// unconfirmed loss, a shared context or an unrelated reset.
+extern NvBool NV_API_CALL nv_lab_skip_lost_stall(void *os_info);
+static NvBool
+_labSkipDisconnectedStall(OBJGPU *pGpu)
+{
+    return !RMCFG_FEATURE_PLATFORM_GSP && pGpu != NULL &&
+           !API_GPU_ATTACHED_SANITY_CHECK(pGpu) &&
+           nv_lab_skip_lost_stall(pGpu->pOsGpuInfo);
+}
+
 static NV_STATUS
 _intrServiceStallCommonCheckBegin
 (
@@ -1692,6 +1703,9 @@ intrServiceStallList_IMPL
     NvBool              bPending;
     CALL_CONTEXT       *pOldContext = NULL;
 
+    if (_labSkipDisconnectedStall(pGpu))
+        return;
+
     NV_ASSERT_OK_OR_ELSE(status, _intrServiceStallCommonCheckBegin(pGpu, pIntr, &pOldContext), return);
 
     do
@@ -1744,6 +1758,9 @@ intrServiceStallSingle_IMPL
 
     bitVectorClrAll(&engines);
     bitVectorSet(&engines, engIdx);
+
+    if (_labSkipDisconnectedStall(pGpu))
+        return;
 
     NV_ASSERT_OK_OR_ELSE(status, _intrServiceStallCommonCheckBegin(pGpu, pIntr, &pOldContext), return);
 

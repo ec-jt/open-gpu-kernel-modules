@@ -188,6 +188,9 @@ struct uvm_va_space_struct
 {
     // Mask of gpus registered with the va space
     uvm_processor_mask_t registered_gpus;
+    bool lab_check_loss;
+    // Valid only while this VA holds the selected GPU registration.
+    atomic_t *lab_peer_hold;
 
     // Count of integrated GPUs in a VA space.
     NvU32 num_integrated_gpus;
@@ -611,6 +614,8 @@ static uvm_va_space_t *uvm_fd_va_space(struct file *filp)
 {
     return uvm_fd_get_type(filp, UVM_FD_VA_SPACE);
 }
+
+bool uvm_lab_va_lost(uvm_va_space_t *va_space);
 
 static uvm_va_space_t *uvm_va_space_get(struct file *filp)
 {

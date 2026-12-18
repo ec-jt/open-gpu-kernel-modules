@@ -590,6 +590,9 @@ static NV_STATUS channel_reserve_in_pool(uvm_channel_pool_t *pool,
 
     UVM_ASSERT(pool);
 
+    if (nv_lab_lost(pool->manager->gpu->parent->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
+
     if (g_uvm_global.conf_computing_enabled)
         return channel_reserve_and_lock_in_pool(pool, reserve_type, channel_out);
 
@@ -652,6 +655,10 @@ NV_STATUS uvm_channel_reserve_gpu_to_gpu(uvm_channel_manager_t *manager,
 {
     const NvU32 dst_gpu_index = uvm_id_gpu_index(dst_gpu->id);
     uvm_channel_pool_t *pool = manager->pool_to_use.gpu_to_gpu[dst_gpu_index];
+
+    // Do not submit a peer operation after either endpoint has been lost.
+    if (!nv_lab_pair_open(manager->gpu->parent->lab_loss, dst_gpu->parent->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
 
     // If there is no recommended pool for the given GPU pair, use default
     if (pool == NULL)
@@ -948,6 +955,8 @@ NV_STATUS uvm_channel_begin_push(uvm_channel_t *channel, uvm_push_t *push)
     UVM_ASSERT(push);
 
     manager = channel->pool->manager;
+    if (nv_lab_lost(manager->gpu->parent->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
 
     // Only SEC2 and WLC with set up fixed schedule can use direct push
     // submission. All other cases (including WLC pre-schedule) need to
@@ -1867,6 +1876,9 @@ NV_STATUS uvm_channel_reserve(uvm_channel_t *channel, NvU32 num_gpfifo_entries)
     NV_STATUS status = NV_OK;
     uvm_spin_loop_t spin;
 
+    if (nv_lab_lost(uvm_channel_get_gpu(channel)->parent->lab_loss))
+        return NV_ERR_GPU_IS_LOST;
+
     // Direct channel reservations don't use p2p
     if (g_uvm_global.conf_computing_enabled)
         return channel_reserve_and_lock(channel, num_gpfifo_entries, UVM_CHANNEL_RESERVE_NO_P2P);
@@ -2093,6 +2105,28 @@ NV_STATUS uvm_channel_check_errors(uvm_channel_t *channel)
     uvm_gpfifo_entry_t *fatal_entry;
     NV_STATUS status = uvm_channel_get_status(channel);
 
+    uvm_parent_gpu_t *parent = uvm_channel_get_gpu(channel)->parent;
+
+    if (nv_lab_lost(parent->lab_loss)) {
+        // RM first locks out new dependencies. A later notifier must
+        // independently match this exact channel and bus loss. Never turn
+        // a failed wait into successful completion, including on teardown.
+        if (status == NV_OK)
+            return NV_ERR_GPU_IS_LOST;
+
+        if (!uvm_channel_is_proxy(channel)) {
+            NvNotification *notifier = channel->channel_info.errorNotifier;
+            NvU16 done = READ_ONCE(notifier->status);
+
+            smp_rmb();
+            if (nv_lab_local_channel_error(parent->lab_loss, status, done, READ_ONCE(notifier->info32))) {
+                pr_warn_ratelimited("UVM lab: isolated Xid 79 on %s, returning GPU lost\n",
+                                    uvm_parent_gpu_name(parent));
+                return NV_ERR_GPU_IS_LOST;
+            }
+        }
+    }
+
     if (status == NV_OK)
         return status;
 
@@ -2286,7 +2320,8 @@ static void channel_destroy(uvm_channel_pool_t *pool, uvm_channel_t *channel)
         // The channel should have been idled before being destroyed, unless an
         // error was triggered. We need to check both error cases (global and
         // channel) to handle the UVM_TEST_CHANNEL_SANITY unit test.
-        if (uvm_global_get_status() == NV_OK && uvm_channel_get_status(channel) == NV_OK)
+        if (uvm_global_get_status() == NV_OK && uvm_channel_get_status(channel) == NV_OK &&
+            !nv_lab_lost(pool->manager->gpu->parent->lab_loss))
             UVM_ASSERT(uvm_gpu_tracking_semaphore_is_completed(&channel->tracking_sem));
 
         // Remove all remaining GPFIFOs from their pushbuffer chunk, since the

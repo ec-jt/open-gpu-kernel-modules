@@ -206,8 +206,26 @@ static NV_STATUS wait_for_other_gpus_if_needed(uvm_tracker_t *tracker, uvm_gpu_t
     if (tracker == NULL)
         return NV_OK;
 
-    if (uvm_push_allow_dependencies_across_gpus())
+    if (uvm_push_allow_dependencies_across_gpus()) {
+        uvm_tracker_entry_t *entry;
+
+        if (likely(!uvm_lab_loss_target))
+            return NV_OK;
+
+        for_each_tracker_entry(entry, tracker) {
+            uvm_gpu_t *other;
+
+            if (!entry->channel)
+                continue;
+            other = uvm_tracker_entry_gpu(entry);
+
+            if (gpu != other && (!nv_lab_share(gpu->parent->lab_loss) ||
+                                 !nv_lab_share(other->parent->lab_loss)))
+                return NV_ERR_GPU_IS_LOST;
+        }
+
         return NV_OK;
+    }
 
     return uvm_tracker_wait_for_other_gpus(tracker, gpu);
 }

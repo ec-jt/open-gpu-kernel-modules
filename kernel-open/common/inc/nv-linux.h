@@ -1092,6 +1092,8 @@ typedef struct nv_dma_map_s {
     } mapping;
 
     struct device *dev;
+    struct list_head lab_link;
+    NvU64 lab_seq;
 } nv_dma_map_t;
 
 #define NV_FOR_EACH_DMA_SUBMAP(dm, sm, i)                                     \
@@ -1481,6 +1483,10 @@ typedef struct nv_linux_state_s {
 
     /* Per-device GPU init on probe setting, initialized from global NVreg_GpuInitOnProbe */
     NvBool init_on_probe;
+
+    // The device lifetime already covers UVM registration through unregister.
+    atomic_t lab_uvm_loss;
+    atomic_t lab_stall_reported;
 } nv_linux_state_t;
 
 extern nv_linux_state_t *nv_linux_devices;

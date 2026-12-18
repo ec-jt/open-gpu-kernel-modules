@@ -2307,6 +2307,8 @@ nv_pci_probe_body
     }
     nv->regs = &nv->bars[NV_GPU_BAR_INDEX_REGS];
 
+    atomic_set(&nvl->lab_uvm_loss, 0);
+    atomic_set(&nvl->lab_stall_reported, 0);
     pci_set_drvdata(pci_dev, (void *)nvl);
 
     /* default to 32-bit PCI bus address space */
