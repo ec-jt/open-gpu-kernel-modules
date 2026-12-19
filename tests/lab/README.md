@@ -71,13 +71,15 @@ unavailable. The six other GPUs remained visible. Training had already
 stopped and the trial was disarmed. This event failed sibling containment.
 Workload continuity and automatic recovery were not exercised.
 
-The target's GSP RPC history showed an incomplete `GSP_RM_ALLOC` starting
+The target's incomplete `GSP_RM_ALLOC` history entry has a `ts_start`
 about 3 ms after the first corrected receiver error and before local DPC.
-The sibling request began after root containment. For this build,
-`osGetTimestamp()` records realtime microseconds. No valid transaction
-header linked that RPC to the root timeout. Record the in-flight accesses
-at containment before assigning a cause. A driver change cannot restore
-a PCI path that is still inaccessible.
+The sibling entry is timestamped after root containment. In
+[`kgspSendRpc`](../../src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c#L505-L521)
+the history entry is recorded **after** the queue send returns success.
+The clock is realtime in microseconds. These timestamps cannot establish
+when the caller started or which PCI request timed out. No valid
+transaction header linked the RPC to the timeout. Record in-flight
+accesses at containment before assigning a cause.
 
 ## Build and offline tests
 
