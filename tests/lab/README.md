@@ -44,7 +44,7 @@ sequence and newest live sequence. Check overflow and no-GPU unmaps too.
 target. The first skip warns once per driver instance.
 
 In one commanded link interruption during eight independent training jobs,
-the seven survivors continued through cleanup. The target's original job
+the seven survivors continued and reported successful CUDA teardown. The target's original job
 failed. Fresh training and bidirectional peer copies succeeded after it
 returned. No spontaneous Surprise Down was established by that command.
 
@@ -55,9 +55,29 @@ returned. No spontaneous Surprise Down was established by that command.
 * The guard counted 14,144,798 skipped polls, one warning and no repeats
   of the former stall assertion. Other driver messages remained. The
   polling work still needs investigation.
-* Before wider use, trace the allocation and final release of those two
-  owners, bound the interrupt retry path, and reproduce a spontaneous
-  failure with switch counters, kernel events and independent job traces.
+* Kernel teardown reported one object still allocated in
+  `uvm_gpu_chunk_5` at `deinit_chunk_split_cache` in both this test and
+  an earlier software DPC test. The suffix is a split level, not a GPU
+  index. A successful client exit cannot verify the kernel allocator.
+  Trace the outstanding object and both detached owners independently.
+
+## Subsequent uncommanded loss
+
+**Hold deployment.** A real fatal Surprise Down occurred after the
+training trial on the same boot and experimental modules. Local DPC
+fired. The root port then reported a fatal Completion Timeout about
+180 ms later. Both endpoints reported Xid 79 and switch management became
+unavailable. The six other GPUs remained visible. Training had already
+stopped and the trial was disarmed. This event failed sibling containment.
+Workload continuity and automatic recovery were not exercised.
+
+The target's GSP RPC history showed an incomplete `GSP_RM_ALLOC` starting
+about 3 ms after the first corrected receiver error and before local DPC.
+The sibling request began after root containment. For this build,
+`osGetTimestamp()` records realtime microseconds. No valid transaction
+header linked that RPC to the root timeout. Record the in-flight accesses
+at containment before assigning a cause. A driver change cannot restore
+a PCI path that is still inaccessible.
 
 ## Build and offline tests
 

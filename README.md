@@ -3,7 +3,9 @@
 Read [the loss-containment notes and limits](tests/lab/README.md) before
 building this branch. The single-port experiment uses a matched NVIDIA and
 UVM module pair. The inherited GDS installer below is outside this test.
-Two DMA references remain unresolved after a commanded link loss.
+**Rollout is on hold.** An uncommanded Surprise Down took both GPUs on
+the branch offline. Two DMA references and a UVM allocator warning remain
+unresolved after a commanded link loss.
 
 # Experimental GeForce GDS branch: 615.78.08-gds
 
